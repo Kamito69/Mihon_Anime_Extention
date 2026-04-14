@@ -16,6 +16,11 @@ import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.util.asJsoup
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.OkHttpClient
@@ -55,29 +60,33 @@ class AnimeVietSub : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
     // ============================== Popular Anime ==============================
 
-    override fun popularAnimeSelector() = ".MovieList li.TPostMv, .MovieListTopCn .TPostMv"
+    override fun popularAnimeSelector() = "div.TPostMv div.TPost.B > a"
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/bang-xep-hang.html", headers)
+    override fun popularAnimeRequest(page: Int): Request =
+        GET("$baseUrl/anime-bo/page/$page/", headers)
 
     override fun popularAnimeFromElement(element: Element): SAnime {
-        val anime = SAnime.create()
-        val a = element.selectFirst("a") ?: return anime
-        anime.setUrlWithoutDomain(a.attr("href"))
-        anime.title = a.selectFirst(".Title")?.text() ?: a.attr("title")
-        anime.thumbnail_url = element.selectFirst("img")?.run {
-            attr("abs:src").ifEmpty { attr("abs:data-src") }
+        return SAnime.create().apply {
+            setUrlWithoutDomain(element.attr("href"))
+            title = element.selectFirst("div.Title")?.text() ?: element.attr("title")
+            thumbnail_url = element.selectFirst("img")?.let {
+                it.attr("abs:src").ifEmpty { it.attr("abs:data-src") }
+            }
         }
-        return anime
     }
 
-    override fun popularAnimeNextPageSelector(): String? = "ul.pagination li a.next"
+    override fun popularAnimeNextPageSelector() = "a.next.page-numbers, .pagination a.next"
 
     // ============================== Latest Anime ==============================
 
-    override fun latestUpdatesSelector() = "section#single-home li.TPostMv"
+    override fun latestUpdatesSelector() = "div.TPostMv div.TPost.B > a"
 
     override fun latestUpdatesRequest(page: Int): Request =
-        if (page == 1) GET(baseUrl, headers) else GET("$baseUrl/anime-moi/trang-$page.html", headers)
+        if (page == 1) {
+            GET("$baseUrl/anime-moi/", headers)
+        } else {
+            GET("$baseUrl/anime-moi/trang-$page.html", headers)
+        }
 
     override fun latestUpdatesFromElement(element: Element) = popularAnimeFromElement(element)
 
@@ -96,7 +105,7 @@ class AnimeVietSub : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         }
     }
 
-    override fun searchAnimeSelector() = ".MovieList li.TPostMv"
+    override fun searchAnimeSelector() = "div.TPostMv div.TPost.B > a"
 
     override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
 
@@ -108,17 +117,25 @@ class AnimeVietSub : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
         val document = client.newCall(GET(baseUrl + anime.url, headers)).execute().asJsoup()
 
         anime.title = document.selectFirst("h1.Title")?.text() ?: ""
-        anime.genre = document.select("li.AAIco-adjust:contains(Thể loại) a").joinToString(", ") { it.text() }
-        anime.description = document.selectFirst(".Description")?.text() ?: ""
+
+        val subTitle = document.selectFirst("h2.SubTitle")?.text() ?: ""
+        val description = document.selectFirst(".Description")?.text() ?: ""
+        anime.description = if (subTitle.isNotEmpty()) "($subTitle)\n\n$description" else description
+
+        // ul.InfoList li.AAIco-adjust xác nhận từ detail.html
+        anime.genre = document.select("ul.InfoList li.AAIco-adjust:contains(Thể loại) a")
+            .joinToString(", ") { it.text() }
+
         anime.thumbnail_url = document.selectFirst(".Image img")?.run {
             attr("abs:src").ifEmpty { attr("abs:data-src") }
         }
 
-        val statusText = document.select("li.AAIco-adjust:contains(Trạng thái)").text()
+        val statusText = document.select("ul.InfoList li.AAIco-adjust:contains(Trạng thái)").text()
         anime.status = parseStatus(statusText)
 
-        anime.author = document.select("li.AAIco-adjust:contains(Đạo diễn)").text().substringAfter("Đạo diễn:").trim()
-        anime.artist = document.select("li.AAIco-adjust:contains(Studio) a").text()
+        anime.author = document.select("ul.InfoList li.AAIco-adjust:contains(Đạo diễn)")
+            .text().substringAfter("Đạo diễn:").trim()
+        anime.artist = document.select("ul.InfoList li.AAIco-adjust:contains(Studio) a").text()
 
         anime.initialized = true
         return anime
@@ -137,22 +154,32 @@ class AnimeVietSub : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
 
     // ============================== Episode List ==============================
 
-    override fun episodeListSelector(): String = "ul.list-episode li a"
+    override fun episodeListSelector() = "#list-server .list-episode li a.episode-link"
 
     override fun episodeListParse(response: Response): List<SEpisode> {
-        var document = response.asJsoup()
+        var doc = response.asJsoup()
 
-        val watchButton = document.selectFirst("a.watch_button_more, a[href*='/xem-phim.html']")
-        if (watchButton != null) {
-            document = client.newCall(GET(watchButton.attr("abs:href"), headers)).execute().asJsoup()
+        // Detail page (/phim/{slug}/) KHÔNG có #list-server (xác nhận từ detail.html)
+        // → Lấy link tập mới nhất từ li.latest_eps, hoặc follow watch_button_more
+        if (doc.select("#list-server").isEmpty()) {
+            val playUrl = doc.selectFirst("li.AAIco-adjust.latest_eps a")?.attr("abs:href")
+                ?: doc.selectFirst("a.watch_button_more, a[href*='xem-phim.html']")?.attr("abs:href")
+                ?: return emptyList()
+            doc = client.newCall(GET(playUrl, headers)).execute().asJsoup()
         }
 
-        return document.select(episodeListSelector()).map { element ->
+        return doc.select(episodeListSelector()).map { a ->
             SEpisode.create().apply {
-                setUrlWithoutDomain(element.attr("href"))
-                val epText = element.text().trim()
-                name = if (epText.all { it.isDigit() }) "Tập $epText" else epText
-                episode_number = epText.filter { it.isDigit() || it == '.' }.toFloatOrNull() ?: 1F
+                setUrlWithoutDomain(a.attr("href"))
+                val titleAttr = a.attr("title")
+                val epText = a.text().trim()
+                name = when {
+                    titleAttr.isNotEmpty() -> titleAttr
+                    epText.all { it.isDigit() } -> "Tập $epText"
+                    else -> epText
+                }
+                episode_number = epText.filter { it.isDigit() || it == '.' }
+                    .toFloatOrNull() ?: 1F
             }
         }.reversed()
     }
@@ -162,41 +189,79 @@ class AnimeVietSub : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
     // ============================== Video List ==============================
 
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        val scriptHtml = document.select("script").html()
+        val doc = response.asJsoup()
+        val scriptText = doc.select("script:not([src])").joinToString("\n") { it.data() }
 
-        // Extract PLAYER_DATA
-        val playerDataJson = Regex("""window\.PLAYER_DATA\s*=\s*(\{.*?\});""").find(scriptHtml)?.groupValues?.get(1)
-        if (playerDataJson != null) {
-            val playerData = runCatching { json.decodeFromString<PlayerDataJson>(playerDataJson) }.getOrNull()
-            if (playerData?.link != null) {
-                val link = playerData.link
-                if (link.contains("storage.googleapiscdn.com") || playerData.playTech == "iframe") {
-                    val iframeResponse = client.newCall(GET(link, headers)).execute()
-                    val iframeHtml = iframeResponse.body?.string().orEmpty()
+        val raw = Regex(
+            """window\.PLAYER_DATA\s*=\s*(\{.+?\});""",
+            setOf(RegexOption.DOT_MATCHES_ALL),
+        ).find(scriptText)?.groupValues?.get(1) ?: return emptyList()
 
-                    val hlsUrl = Regex("""file:\s*"([^"]*\.m3u8[^"]*)"""").find(iframeHtml)?.groupValues?.get(1)
-                        ?: Regex("""source:\s*"([^"]*\.m3u8[^"]*)"""").find(iframeHtml)?.groupValues?.get(1)
+        val data = runCatching { json.decodeFromString<PlayerDataJson>(raw) }.getOrNull()
+            ?: return emptyList()
 
-                    if (hlsUrl != null) {
-                        return PlaylistUtils(client).extractFromHls(hlsUrl, referer = link)
+        return when (data.playTech) {
+            "iframe" -> {
+                val iframeUrl = data.link?.jsonPrimitive?.contentOrNull ?: return emptyList()
+                extractFromIframe(iframeUrl)
+            }
+            "api", "all" -> {
+                // link có thể là Array hoặc String (thông báo lỗi)
+                val arr = runCatching { data.link?.jsonArray }.getOrNull()
+                    ?: return emptyList()
+                arr.mapNotNull { el ->
+                    runCatching {
+                        val obj = el.jsonObject
+                        val file = obj["file"]?.jsonPrimitive?.contentOrNull
+                            ?.replace("&http", "http")
+                            ?: return@mapNotNull null
+                        val label = obj["label"]?.jsonPrimitive?.contentOrNull ?: "Unknown"
+                        Pair(file, label)
+                    }.getOrNull()
+                }.flatMap { (file, label) ->
+                    if (file.contains(".m3u8")) {
+                        PlaylistUtils(client).extractFromHls(file, referer = baseUrl)
+                            .map { v -> Video(v.url, "$label - ${v.quality}", v.url, v.headers) }
+                    } else {
+                        listOf(Video(file, label, file, headers))
                     }
                 }
             }
+            "embed" -> {
+                val embedUrl = data.link?.jsonPrimitive?.contentOrNull ?: return emptyList()
+                listOf(Video(embedUrl, "Embed", embedUrl, headers))
+            }
+            else -> emptyList()
         }
+    }
 
-        return emptyList()
+    private fun extractFromIframe(iframeUrl: String): List<Video> {
+        val body = runCatching {
+            client.newCall(GET(iframeUrl, headers)).execute().body?.string()
+        }.getOrNull() ?: return emptyList()
+
+        // Thử tìm HLS URL trực tiếp trong HTML của iframe player
+        val hls = Regex("""["']?(https?://[^"'\s]+\.m3u8[^"'\s]*)["']?""")
+            .find(body)?.groupValues?.get(1)
+
+        return if (hls != null) {
+            PlaylistUtils(client).extractFromHls(hls, referer = iframeUrl)
+        } else {
+            emptyList()
+        }
     }
 
     @Serializable
     data class PlayerDataJson(
-        val link: String? = null,
+        val link: JsonElement? = null,
         val playTech: String? = null,
     )
 
     override fun videoListSelector(): String = throw UnsupportedOperationException()
     override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
     override fun videoUrlParse(document: Document): String = throw UnsupportedOperationException()
+
+    // ============================== Preferences ==============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         ListPreference(screen.context).apply {
