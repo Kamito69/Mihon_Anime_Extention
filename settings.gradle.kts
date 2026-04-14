@@ -42,9 +42,9 @@ fun loadIndividualExtension(lang: String, name: String) {
 fun File.getChunk(chunk: Int, chunkSize: Int): List<File>? {
     return listFiles()
         // Lang folder
-        ?.filter { it.isDirectory }
+        ?.filter { it.isDirectory && !it.name.startsWith(".") && it.name != "build" }
         // Extension subfolders
-        ?.mapNotNull { dir -> dir.listFiles()?.filter { it.isDirectory } }
+        ?.mapNotNull { dir -> dir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") && it.name != "build" } }
         ?.flatten()
         ?.sortedBy { it.name }
         ?.chunked(chunkSize)
@@ -54,7 +54,7 @@ fun File.getChunk(chunk: Int, chunkSize: Int): List<File>? {
 fun File.eachDir(block: (File) -> Unit) {
     val files = listFiles() ?: return
     for (file in files) {
-        if (file.isDirectory && file.name != ".gradle" && file.name != "build") {
+        if (file.isDirectory && !file.name.startsWith(".") && file.name != "build") {
             block(file)
         }
     }
